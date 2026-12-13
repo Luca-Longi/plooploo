@@ -1,6 +1,6 @@
 # Blender source — lives locally only, not tracked in git
-plooploo.blend
-plooploo.blend1
+*.blend
+*.blend1
 blender-*/
 
 # Local-only scripts
