@@ -91,6 +91,60 @@ class PostingTests(unittest.TestCase):
         self.assertEqual(saved["last_render"], "new")
         self.assertEqual(saved["last_tweeted"], receipt)
 
+    def test_publish_retries_transient_http_rejection(self):
+        class HttpError(Exception):
+            def __init__(self, status_code, text=""):
+                super().__init__(f"{status_code} error")
+                self.response = Mock(status_code=status_code, text=text)
+
+        api_v1 = Mock()
+        api_v1.media_upload.side_effect = [
+            Mock(media_id_string="m1"),
+            Mock(media_id_string="m2"),
+        ]
+        client_v2 = Mock()
+        client_v2.create_tweet.side_effect = [
+            HttpError(403, '{"title":"Forbidden"}'),
+            Mock(data={"id": "999"}),
+        ]
+
+        with patch.object(posting.time, "sleep"):
+            response = posting.publish_tweet_with_retry(
+                api_v1, client_v2, "preview.png", "hello"
+            )
+        self.assertEqual(response.data["id"], "999")
+        self.assertEqual(client_v2.create_tweet.call_count, 2)
+        self.assertEqual(api_v1.media_upload.call_count, 2)
+
+    def test_publish_does_not_retry_duplicate_or_timeout(self):
+        class HttpError(Exception):
+            def __init__(self, status_code, text=""):
+                super().__init__(f"{status_code} error")
+                self.response = Mock(status_code=status_code, text=text)
+
+        api_v1 = Mock()
+        api_v1.media_upload.return_value = Mock(media_id_string="m1")
+
+        client_dup = Mock()
+        client_dup.create_tweet.side_effect = HttpError(
+            403, '{"detail":"You are not allowed to create a Tweet with duplicate content."}'
+        )
+        with patch.object(posting.time, "sleep"), self.assertRaises(HttpError):
+            posting.publish_tweet_with_retry(api_v1, client_dup, "preview.png", "hello")
+        self.assertEqual(client_dup.create_tweet.call_count, 1)
+
+        client_timeout = Mock()
+        client_timeout.create_tweet.side_effect = TimeoutError("timed out")
+        with patch.object(posting.time, "sleep"), self.assertRaises(TimeoutError):
+            posting.publish_tweet_with_retry(api_v1, client_timeout, "preview.png", "hello")
+        self.assertEqual(client_timeout.create_tweet.call_count, 1)
+
+    def test_powershell_schedule_matches_python_schedule(self):
+        ps_text = Path(__file__).with_name("check_x_post.ps1").read_text(encoding="utf-8")
+        expected_hours = [hour for hour, _ in posting.TARGET_HOURS_SCHEDULE]
+        expected_literal = "@(" + ", ".join(str(h) for h in expected_hours) + ")"
+        self.assertIn(expected_literal, ps_text)
+
 
 if __name__ == "__main__":
     unittest.main()

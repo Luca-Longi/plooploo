@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -64,9 +65,113 @@ HASHTAG_POOL = [
 ]
 
 
+RETRYABLE_STATUS_CODES = {403, 429, 500, 502, 503, 504}
+NON_RETRYABLE_ERROR_MARKERS = (
+    "duplicate",
+    "suspended",
+    "locked",
+    "readonly",
+    "read-only",
+)
+
+
 def get_target_hour_cet(piece_number: int) -> tuple[int, str]:
     """Returns (target_hour_cet, target_timezone_description) for a given piece number."""
     return TARGET_HOURS_SCHEDULE[piece_number % len(TARGET_HOURS_SCHEDULE)]
+
+
+def format_x_error(error: Exception) -> str:
+    details = [f"{type(error).__name__}: {error}"]
+    response = getattr(error, "response", None)
+    if response is not None:
+        details.append(f"HTTP status: {getattr(response, 'status_code', 'unknown')}")
+        body = getattr(response, "text", None)
+        if body:
+            details.append(f"Response body: {body}")
+    api_errors = getattr(error, "api_errors", None)
+    if api_errors:
+        details.append(f"API errors: {api_errors}")
+    api_messages = getattr(error, "api_messages", None)
+    if api_messages:
+        details.append(f"API messages: {api_messages}")
+    return "\n".join(details)
+
+
+def is_retryable_publish_error(error: Exception) -> bool:
+    """
+    Retry only explicit HTTP rejections where X definitively declined the request.
+    Never retry timeouts or connection drops where the post outcome is unknown.
+    """
+    response = getattr(error, "response", None)
+    if response is None:
+        return False
+    status_code = getattr(response, "status_code", None)
+    if status_code not in RETRYABLE_STATUS_CODES:
+        return False
+    combined = " ".join(
+        str(part)
+        for part in (
+            error,
+            getattr(response, "text", ""),
+            getattr(error, "api_messages", ""),
+            getattr(error, "api_errors", ""),
+        )
+        if part
+    ).lower()
+    return not any(marker in combined for marker in NON_RETRYABLE_ERROR_MARKERS)
+
+
+def upload_preview_with_retry(
+    api_v1,
+    image_path: str,
+    max_attempts: int = 3,
+    base_delay: float = 3.0,
+) -> str:
+    for attempt in range(1, max_attempts + 1):
+        try:
+            print(f"Uploading frame preview to X (attempt {attempt}/{max_attempts})...")
+            media = api_v1.media_upload(filename=image_path)
+            media_id = media.media_id_string
+            print(f"Media uploaded to X infrastructure successfully. ID: {media_id}")
+            return media_id
+        except Exception as e:
+            if attempt >= max_attempts:
+                raise
+            delay = base_delay * attempt
+            print(
+                f"Media upload attempt {attempt}/{max_attempts} failed ({format_x_error(e)}). "
+                f"Retrying in {delay:.0f}s..."
+            )
+            time.sleep(delay)
+    raise RuntimeError("Media upload failed unexpectedly.")
+
+
+def publish_tweet_with_retry(
+    api_v1,
+    client_v2,
+    image_path: str,
+    post_text: str,
+    max_attempts: int = 3,
+    base_delay: float = 5.0,
+    post_upload_delay: float = 2.0,
+):
+    for attempt in range(1, max_attempts + 1):
+        media_id = upload_preview_with_retry(api_v1, image_path)
+        if post_upload_delay > 0:
+            time.sleep(post_upload_delay)
+        try:
+            return client_v2.create_tweet(text=post_text, media_ids=[media_id])
+        except Exception as e:
+            if attempt < max_attempts and is_retryable_publish_error(e):
+                delay = base_delay * attempt
+                print(
+                    f"Tweet publish attempt {attempt}/{max_attempts} rejected by X:\n"
+                    f"{format_x_error(e)}\nRetrying in {delay:.0f}s..."
+                )
+                time.sleep(delay)
+                continue
+            raise
+    raise RuntimeError("Tweet publish failed unexpectedly.")
 
 
 def parse_args() -> argparse.Namespace:
@@ -230,13 +335,7 @@ def main() -> None:
             access_token_secret=os.environ["X_ACCESS_TOKEN_SECRET"],
         )
 
-        # 7. Upload the extracted preview image to X
-        print("Uploading frame preview to X...")
-        media = api_v1.media_upload(filename=TEMP_IMAGE_PATH)
-        media_id = media.media_id_string
-        print(f"Media uploaded to X infrastructure successfully. ID: {media_id}")
-
-        # 8. Build presentation text and execute tweet publish step
+        # 7. Build presentation text and re-check freshness before touching X
         # Keep retry content stable for the same piece.
         selection = random.Random(current_number)
         intro_text = selection.choice(TEXT_VARIATIONS)
@@ -256,6 +355,15 @@ def main() -> None:
             latest_log = json.loads(
                 subprocess.check_output(["git", "show", f"FETCH_HEAD:{JSON_PATH}"])
             )
+            latest_tweeted = latest_log.get("last_tweeted")
+            latest_tweeted_video = (
+                latest_tweeted.get("video")
+                if isinstance(latest_tweeted, dict)
+                else latest_tweeted
+            )
+            if latest_tweeted_video == current_number:
+                print(f"Piece #{current_number} was already recorded as tweeted. Skipping.")
+                return
             if (latest_log["video_count"], latest_log["last_render"]) != (
                 current_number, log_data["last_render"]
             ):
@@ -266,7 +374,13 @@ def main() -> None:
             print(f"Piece #{current_number} expired before publishing. Skipping.")
             return
 
-        response = client_v2.create_tweet(text=post_text, media_ids=[media_id])
+        # 8. Upload preview image and publish tweet with transient-error retries
+        response = publish_tweet_with_retry(
+            api_v1=api_v1,
+            client_v2=client_v2,
+            image_path=TEMP_IMAGE_PATH,
+            post_text=post_text,
+        )
         tweet_id = (getattr(response, "data", None) or {}).get("id")
         if not tweet_id:
             raise RuntimeError("X returned no post ID. Check X before retrying this run.")
@@ -288,19 +402,7 @@ def main() -> None:
         print(f"Updated {JSON_PATH} with tweet record for Piece #{current_number}.")
 
     except Exception as e:
-        print(f"Failed to publish tweet to X: {type(e).__name__}: {e}")
-        response = getattr(e, "response", None)
-        if response is not None:
-            print(f"HTTP status: {getattr(response, 'status_code', 'unknown')}")
-            body = getattr(response, "text", None)
-            if body:
-                print(f"Response body: {body}")
-        api_errors = getattr(e, "api_errors", None)
-        if api_errors:
-            print(f"API errors: {api_errors}")
-        api_messages = getattr(e, "api_messages", None)
-        if api_messages:
-            print(f"API messages: {api_messages}")
+        print(f"Failed to publish tweet to X:\n{format_x_error(e)}")
         sys.exit(1)
     finally:
         # Clean up the local runner workspace by deleting the temporary file

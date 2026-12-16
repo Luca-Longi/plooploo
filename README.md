@@ -1,26 +1,40 @@
 # plooploo
 p loop loo
 
-Configure the renderer PC's Windows task `PlooplooXPostingCheck` to check every
-30 minutes using `.github/scripts/check_x_post.ps1`. It reads the live posting record and
-requests a GitHub Actions run for an unpublished current render. It uses the
-existing GitHub CLI login, so X credentials stay in GitHub secrets.
-The task requires the Windows user to be logged in and the PC awake and online.
-Missed checks resume when the PC is available.
-Use `-CheckOnly` to verify the live state without requesting a publishing run.
+## Daily X Posting Reliability
 
-GitHub's scheduled checks at :07 and :37 and new-render pushes provide additional
-triggers. All triggers use the same serialized publishing workflow.
+Posting is backed by three independent layers so GitHub Actions cron throttling
+cannot cause a daily piece to be skipped:
+
+1. **Windows Scheduled Task (`PlooplooXPostingCheck`)**: runs silently every
+   15 minutes via `.github/scripts/run_x_post_check.vbs` →
+   `.github/scripts/check_x_post.ps1` whenever the PC is awake and online
+   (`StartWhenAvailable` catches up immediately on wake). It reads live
+   `render_log.json` from GitHub, checks the rotating Rome/Paris target hour,
+   skips if already tweeted or if a workflow run is already active, and triggers
+   `workflow_dispatch` on `tweet.yml` via `gh` (bypassing GitHub's throttled
+   schedule queue). Use `-CheckOnly` to inspect live state without dispatching.
+   Logs are stored in `%LOCALAPPDATA%\Plooploo\x_posting_check.log`.
+2. **Pre-render catch-up in `generate_daily.py`**: when `PlooplooDailyRender`
+   wakes the PC at 01:00 CET, it checks whether the previous piece is still
+   unposted and eligible before overwriting `assets/daily_loop.webm`. If so, it
+   dispatches `tweet.yml`, waits for the receipt commit, and pulls `main` before
+   rendering the next piece.
+3. **GitHub Actions triggers (`tweet.yml`)**: `on: schedule` (`7,37 * * * *`)
+   and `on: push` provide cloud-side checks. All triggers share the same
+   serialized workflow (`concurrency: daily-x-post`).
+
 Each piece keeps its rotating target hour in Central European local time
-(CET/CEST, the same time as Rome), between 04:00 and 18:00. The first run after that hour publishes;
-later runs skip pieces already recorded in `render_log.json`.
+(CET/CEST, the same time as Rome), between 04:00 and 18:00. The first run after
+that hour publishes; later runs skip pieces already recorded in
+`render_log.json`.
 
-Checks run before publishing dependencies are installed. GitHub may delay or
-miss scheduled runs, so later checks can catch up after midnight while the
-same render is still current and less than 24 hours old. The workflow checks
-the latest render on `main` again just before publishing. Posting
-runs are serialized to prevent overlapping workflows from publishing the same
-piece.
+Checks run before publishing dependencies are installed. Later checks can catch
+up after midnight while the same render is still current and less than 24 hours
+old. Before publishing, the workflow re-checks `origin/main` to ensure the piece
+was neither replaced nor already recorded, and retries transient X API HTTP
+rejections (403/429/5xx) with backoff while never retrying timeouts or duplicate
+errors.
 
 To publish early, run **Tweet Daily Render** manually with `force` enabled.
 This bypasses the target hour for the current render within its 24-hour window
