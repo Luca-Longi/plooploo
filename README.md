@@ -6,23 +6,20 @@ p loop loo
 Posting is backed by three independent layers so GitHub Actions cron throttling
 cannot cause a daily piece to be skipped:
 
-1. **Windows Scheduled Task (`PlooplooXPostingCheck`)**: runs silently every
-   15 minutes via `.github/scripts/run_x_post_check.vbs` →
+1. **Cloudflare Worker (`plooploo-x-dispatcher`)**: primary cloud trigger
+   running on cron `5 2-20 * * *` (UTC, covering `04:00–21:00` CET/CEST). It
+   reads live `render_log.json` via the GitHub API, checks the rotating
+   Rome/Paris target hour, and triggers `workflow_dispatch` on `tweet.yml` —
+   working reliably even when the renderer PC stays in standby.
+2. **Windows Scheduled Task (`PlooplooXPostingCheck`)**: local backup running
+   silently every 15 minutes via `.github/scripts/run_x_post_check.vbs` →
    `.github/scripts/check_x_post.ps1` whenever the PC is awake and online
-   (`StartWhenAvailable` catches up immediately on wake). It reads live
-   `render_log.json` from GitHub, checks the rotating Rome/Paris target hour,
-   skips if already tweeted or if a workflow run is already active, and triggers
-   `workflow_dispatch` on `tweet.yml` via `gh` (bypassing GitHub's throttled
-   schedule queue). Use `-CheckOnly` to inspect live state without dispatching.
-   Logs are stored in `%LOCALAPPDATA%\Plooploo\x_posting_check.log`.
-2. **Pre-render catch-up in `generate_daily.py`**: when `PlooplooDailyRender`
-   wakes the PC at 01:00 CET, it checks whether the previous piece is still
-   unposted and eligible before overwriting `assets/daily_loop.webm`. If so, it
-   dispatches `tweet.yml`, waits for the receipt commit, and pulls `main` before
-   rendering the next piece.
+   (`StartWhenAvailable` catches up on wake). Use `-CheckOnly` to inspect live
+   state without dispatching. Logs are stored in
+   `%LOCALAPPDATA%\Plooploo\x_posting_check.log`.
 3. **GitHub Actions triggers (`tweet.yml`)**: `on: schedule` (`7,37 * * * *`)
-   and `on: push` provide cloud-side checks. All triggers share the same
-   serialized workflow (`concurrency: daily-x-post`).
+   and `on: push` provide additional cloud-side checks. All triggers share the
+   same serialized workflow (`concurrency: daily-x-post`).
 
 Each piece keeps its rotating target hour in Central European local time
 (CET/CEST, the same time as Rome), between 04:00 and 18:00. The first run after
