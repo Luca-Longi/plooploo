@@ -288,7 +288,19 @@ def main() -> None:
         print(f"Updated {JSON_PATH} with tweet record for Piece #{current_number}.")
 
     except Exception as e:
-        print(f"Failed to publish tweet to X: {e}")
+        print(f"Failed to publish tweet to X: {type(e).__name__}: {e}")
+        response = getattr(e, "response", None)
+        if response is not None:
+            print(f"HTTP status: {getattr(response, 'status_code', 'unknown')}")
+            body = getattr(response, "text", None)
+            if body:
+                print(f"Response body: {body}")
+        api_errors = getattr(e, "api_errors", None)
+        if api_errors:
+            print(f"API errors: {api_errors}")
+        api_messages = getattr(e, "api_messages", None)
+        if api_messages:
+            print(f"API messages: {api_messages}")
         sys.exit(1)
     finally:
         # Clean up the local runner workspace by deleting the temporary file
